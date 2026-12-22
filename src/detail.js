@@ -1,7 +1,10 @@
-// Janela de detalhes: briefing + atualizações de um item. Depende de common.js.
+// Janela de detalhes: briefing + subtarefas + atualizações de um item. Depende de common.js.
+// A mesma página serve a janela "detail" (tarefa) e a "subtask" (subtarefa aberta a partir dela).
 const { listen, emitTo } = TAURI.event;
 
 const BRIEF_RE = /brief/i;
+const WIN = appWindow.label; // "detail" ou "subtask"
+const IS_SUBTASK = WIN === 'subtask';
 
 let itemId = new URLSearchParams(location.search).get('id');
 let item = null; // dados carregados do monday
@@ -33,6 +36,15 @@ async function queryItem(id) {
       id name url
       board { id name columns(types: [status, people]) { id title type ${f} } }
       group { title color }
+      parent_item { id name }
+      subitems {
+        id name
+        column_values {
+          id type text
+          column { title }
+          ... on StatusValue { label_style { color } }
+        }
+      }
       column_values {
         id type text
         column { title }
@@ -141,6 +153,14 @@ function render() {
 
   // --- cabeçalho do item
   const head = el('div', 'item-head');
+  if (it.parent_item?.id) {
+    // subtarefa: atalho para a tarefa pai (abre/reaproveita a janela de detalhes)
+    const parent = el('button', 'parent-link');
+    parent.append(icon('corner'), el('span', null, `Subtarefa de: ${it.parent_item.name}`));
+    parent.title = 'Abrir a tarefa pai';
+    parent.addEventListener('click', () => openItem(it.parent_item.id, 'detail'));
+    head.append(parent);
+  }
   head.append(el('h1', 'selectable', it.name));
   if (it.group?.title) {
     const g = el('div', 'group', it.group.title);
@@ -231,6 +251,16 @@ function render() {
     main.append(det);
   }
 
+  // --- subtarefas (antes das atualizações)
+  const subs = it.subitems || [];
+  if (subs.length) {
+    const sSub = section('Subtarefas', subs.length);
+    const list = el('ul', 'subtasks');
+    for (const s of subs) list.append(renderSubitem(s));
+    sSub.append(list);
+    main.append(sSub);
+  }
+
   // --- atualizações
   const updates = it.updates || [];
   const sUpd = section('Atualizações', updates.length);
@@ -240,6 +270,58 @@ function render() {
 
   const now = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   $('#footer').textContent = `Carregado às ${now}`;
+}
+
+/** Linha de uma subtarefa: status, nome, responsáveis e prazo. Clique abre na janela de subtarefa. */
+function renderSubitem(s) {
+  const cvs = s.column_values || [];
+  // mesma regra da tarefa: coluna com nome de status primeiro; senão, a primeira preenchida
+  const statuses = cvs.filter((v) => v.type === 'status')
+    .sort((a, b) => byHint(STATUS_HINT_RE)(a.column || {}, b.column || {}));
+  const status = STATUS_HINT_RE.test(statuses[0]?.column?.title || '')
+    ? statuses[0]
+    : statuses.find((v) => v.text) || statuses[0];
+  const people = cvs.filter((v) => v.type === 'people' && v.text?.trim()).map((v) => v.text).join(', ');
+  const date = cvs.find((v) => v.type === 'date' && /^\d{4}-\d{2}-\d{2}/.test(v.text || ''));
+
+  const li = el('li', 'subtask');
+  li.tabIndex = 0;
+  li.title = 'Abrir subtarefa';
+  const color = status?.text ? status.label_style?.color : null;
+  const bar = el('span', 'bar');
+  if (color) bar.style.background = color;
+  li.append(bar, el('span', 'name', s.name));
+
+  const meta = el('span', 'meta');
+  const pill = el('span', status?.text ? 'pill' : 'pill empty-pill', status?.text || 'Sem status');
+  pill.style.background = color || 'var(--muted)';
+  meta.append(pill);
+  if (people) {
+    const p = el('span', 'who', people);
+    p.title = people;
+    meta.append(p);
+  }
+  if (date) {
+    const f = formatDate(date.text.slice(0, 10));
+    meta.append(el('span', `date ${f.cls}`, f.text));
+  }
+  li.append(meta);
+
+  const open = () => openItem(s.id, 'subtask');
+  li.addEventListener('click', open);
+  li.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
+  return li;
+}
+
+function openItem(id, window) {
+  invoke('open_detail', { itemId: String(id), window }).catch((err) => toast(String(err), true));
+}
+
+/** Avisa a janela de detalhes (tarefa pai) que colunas desta subtarefa mudaram. */
+function notifyParent(columns) {
+  if (IS_SUBTASK && item?.parent_item?.id) {
+    emitTo('detail', 'subitem-changed', { id: item.id, parentId: item.parent_item.id, columns }).catch(() => {});
+  }
 }
 
 function renderUpdate(u, isReply = false) {
@@ -318,6 +400,7 @@ async function updateStatus(columnId, opt) {
     render();
     toast(`Status: ${res.status}`);
     emitTo('main', 'item-changed', { id: item.id, status: res.status, color: res.color || opt.color }).catch(() => {});
+    notifyParent({ [columnId]: { text: res.status, color: res.color || opt.color } });
   } catch (err) {
     toast(`Não foi possível alterar: ${err}`, true);
   }
@@ -350,6 +433,7 @@ async function toggleAssign(btn, wasMine) {
     const { unassigned } = classifyPeople(res.people, item.meId);
     toast(wasMine ? (unassigned ? 'Removido de você — agora sem responsável' : 'Removido de você') : 'Atribuído a você');
     emitTo('main', 'item-changed', { id: item.id, people: res.people }).catch(() => {});
+    notifyParent(Object.fromEntries(Object.entries(res.texts).map(([col, text]) => [col, { text }])));
   } catch (err) {
     btn.disabled = false;
     toast(`Não foi possível alterar: ${err}`, true);
@@ -381,6 +465,20 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !document.querySelector('.picker')) appWindow.close();
 });
 
-listen('load-item', ({ payload }) => load(payload));
+listen(`load-${WIN}`, ({ payload }) => load(payload));
+
+// a janela de subtarefa alterou status/responsáveis: atualiza a linha na lista de subtarefas
+listen('subitem-changed', ({ payload }) => {
+  if (IS_SUBTASK || !item || String(payload.parentId) !== item.id) return;
+  const sub = (item.subitems || []).find((s) => s.id === String(payload.id));
+  if (!sub) return;
+  for (const [col, v] of Object.entries(payload.columns || {})) {
+    const cv = sub.column_values.find((c) => c.id === col);
+    if (!cv) continue;
+    cv.text = v.text;
+    if (v.color) cv.label_style = { color: v.color };
+  }
+  render();
+});
 
 load();

@@ -1,6 +1,6 @@
 [package]
 name = "monday-widget"
-version = "0.1.0"
+version = "0.2.0"
 description = "Widget de área de trabalho para o monday.com"
 edition = "2021"
 

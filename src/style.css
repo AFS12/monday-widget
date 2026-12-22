@@ -256,6 +256,23 @@ details.cols dl { display: grid; grid-template-columns: minmax(80px, 35%) 1fr; g
 details.cols dt { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 details.cols dd { margin: 0; word-break: break-word; }
 
+/* subtarefas: mesma linguagem visual da lista do widget */
+ul.subtasks { padding: 0; display: flex; flex-direction: column; gap: 2px; }
+li.subtask { grid-template-columns: 4px 1fr; padding: 6px 8px 6px 6px; border: 1px solid transparent; }
+li.subtask:hover { border-color: var(--line); }
+li.subtask:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+li.subtask .meta { overflow: hidden; }
+li.subtask .pill { cursor: inherit; }
+li.subtask .pill:hover { filter: none; box-shadow: none; }
+li.subtask .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.parent-link {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; margin: 0 0 6px; padding: 2px 6px 2px 4px;
+  border: 0; border-radius: 4px; background: transparent; color: var(--muted); font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.parent-link span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.parent-link:hover { background: var(--hover); color: var(--accent); }
+.parent-link .ico { width: 13px; height: 13px; flex: none; }
+
 .update { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 8px; background: var(--field); }
 .update.reply { margin: 10px 0 0 10px; padding: 8px 10px; background: transparent; border-width: 0 0 0 2px; border-radius: 0; }
 .u-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
