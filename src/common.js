@@ -171,6 +171,7 @@ function icon(name) {
     userPlus: '<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M19 8v6M16 11h6"/>',
     userMinus: '<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M16 11h6"/>',
     corner: '<path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 6 6v5"/>',
+    clip: '<path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l8-8"/>',
   };
   const span = document.createElement('span');
   span.className = 'ico';

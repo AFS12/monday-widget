@@ -14,6 +14,7 @@ use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_window_state::StateFlags;
 
 const API_URL: &str = "https://api.monday.com/v2";
+const FILE_API_URL: &str = "https://api.monday.com/v2/file";
 const KEYRING_SERVICE: &str = "monday-widget";
 const KEYRING_ACCOUNT: &str = "api-token";
 /// Precisa ser IDÊNTICO ao "additionalBrowserArgs" do tauri.conf.json:
@@ -76,13 +77,18 @@ fn run_query(query: &str, variables: Option<Value>) -> Result<Value, String> {
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(25))
         .send_json(body);
+    parse_response(response)
+}
 
+/// Converte a resposta HTTP do monday em `data` ou numa mensagem de erro legível.
+fn parse_response(response: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
     let value: Value = match response {
         Ok(r) => r.into_json().map_err(|e| format!("Resposta inválida: {e}"))?,
         Err(ureq::Error::Status(code, r)) => {
             let text = r.into_string().unwrap_or_default();
             return Err(match code {
                 401 | 403 => "Token inválido ou sem permissão (401)".into(),
+                413 => "Arquivo grande demais para o monday".into(),
                 429 => "Limite de requisições do monday atingido, tentando de novo mais tarde".into(),
                 _ => format!("HTTP {code}: {}", truncate(&text, 300)),
             });
@@ -104,6 +110,106 @@ fn run_query(query: &str, variables: Option<Value>) -> Result<Value, String> {
     }
 
     Ok(value.get("data").cloned().unwrap_or(Value::Null))
+}
+
+/// Anexa um arquivo a uma atualização (ou resposta) do monday.
+/// O corpo do invoke são os bytes crus do arquivo; o id da atualização e o nome
+/// do arquivo (URL-encoded) vêm nos cabeçalhos `x-update-id` e `x-file-name`.
+#[tauri::command]
+async fn monday_upload(request: tauri::ipc::Request<'_>) -> Result<Value, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Arquivo inválido".into());
+    };
+    let header = |k: &str| {
+        request
+            .headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let update_id = header("x-update-id");
+    if update_id.is_empty() || !update_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err("ID de atualização inválido".into());
+    }
+    let name = percent_decode(&header("x-file-name"));
+    let name = if name.trim().is_empty() { "arquivo".to_string() } else { name };
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || run_upload(&update_id, &name, &bytes))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn run_upload(update_id: &str, name: &str, bytes: &[u8]) -> Result<Value, String> {
+    let token = read_token().ok_or("Token não configurado")?;
+    let query = format!(
+        "mutation ($file: File!) {{ add_file_to_update(update_id: {update_id}, file: $file) {{ id }} }}"
+    );
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let boundary = format!("----mondaywidget{nanos:x}");
+    // aspas e quebras de linha quebrariam o cabeçalho do multipart
+    let safe_name: String = name
+        .chars()
+        .map(|c| if matches!(c, '"' | '\\' | '\r' | '\n') { '_' } else { c })
+        .collect();
+
+    let mut body = Vec::with_capacity(bytes.len() + 1024);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"query\"\r\n\r\n{query}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"variables[file]\"; filename=\"{safe_name}\"\r\n\
+             Content-Type: {}\r\n\r\n",
+            mime_for(name)
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let response = ureq::post(FILE_API_URL)
+        .set("Authorization", &token)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .timeout(Duration::from_secs(180))
+        .send_bytes(&body);
+    parse_response(response)
+}
+
+fn mime_for(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Decodifica %XX (o nome do arquivo vem URL-encoded para caber num cabeçalho HTTP).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Abre (ou reaproveita) a janela de detalhes de um item.
@@ -137,6 +243,8 @@ async fn open_detail(app: AppHandle, item_id: String, window: Option<String>) ->
         .decorations(false)
         .transparent(true)
         .shadow(false)
+        // sem isso o Tauri intercepta o arrastar-e-soltar e o HTML não recebe os arquivos
+        .disable_drag_drop_handler()
         .additional_browser_args(BROWSER_ARGS);
 
     // subtarefa: ao lado da janela de detalhes; se ela não existir, ao lado do widget
@@ -215,6 +323,7 @@ fn main() {
             save_token,
             clear_token,
             monday_query,
+            monday_upload,
             open_detail
         ])
         .setup(|app| {

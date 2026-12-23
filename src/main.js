@@ -21,6 +21,59 @@ let cache = store.get('cache', null); // { me, items, labels, at }
 let timer = null;
 let loading = false;
 let lastError = null;
+// Pessoa cujas tarefas estão na lista. null = eu. Não é salvo: ao abrir, sempre começa em mim.
+let viewUserId = null;
+// Usuários da conta para o autocomplete: { at, list: [{ id, name, photo }] }, renovado 1x por dia
+let users = store.get('users', null);
+const USERS_TTL = 24 * 60 * 60 * 1000;
+
+const targetId = () => viewUserId || cache?.meId;
+const viewingMe = () => !viewUserId || viewUserId === cache?.meId;
+
+/** O item está atribuído à pessoa selecionada no filtro? */
+const isHit = (i) => (i.people && cache?.targetId ? classifyPeople(i.people, cache.targetId).mine : i.mine !== false);
+
+/** Só a lista "minha" vai para o disco (é a que aparece ao abrir o app). */
+function saveCache() {
+  if (cache && (!cache.targetId || cache.targetId === cache.meId)) store.set('cache', cache);
+}
+
+function personName(id) {
+  if (!cache || String(id) === cache.meId) return 'você';
+  return users?.list.find((p) => p.id === String(id))?.name || 'esta pessoa';
+}
+
+let usersLoading = null;
+/** Todos os usuários (não convidados) da conta, paginando a API. */
+function loadUsers(force = false) {
+  if (!force && users && Date.now() - users.at < USERS_TTL) return Promise.resolve(users);
+  if (usersLoading) return usersLoading;
+  const run = async (photo) => {
+    const list = [];
+    for (let page = 1; page <= 50; page++) {
+      const d = await gql(`query { users(kind: non_guests, limit: 200, page: ${page}) { id name ${photo} } }`);
+      const chunk = d.users || [];
+      for (const u of chunk) {
+        list.push({ id: String(u.id), name: u.name, photo: u[photo] || null });
+      }
+      if (chunk.length < 200) break;
+    }
+    return list.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+  };
+  usersLoading = (async () => {
+    let list;
+    try {
+      list = await run('photo_thumb_small');
+    } catch (e) {
+      if (!/photo/i.test(String(e))) throw e;
+      list = await run(''); // versão da API sem o campo de foto
+    }
+    users = { at: Date.now(), list };
+    store.set('users', users);
+    return users;
+  })().finally(() => { usersLoading = null; });
+  return usersLoading;
+}
 
 // ---------------------------------------------------------------- monday API
 
@@ -33,7 +86,8 @@ function boardScope() {
   return `workspace_ids: [${ws}], limit: 100, state: active`;
 }
 
-async function fetchMyItems(onPartial) {
+/** target = id da pessoa cujas tarefas buscar (null = eu) */
+async function fetchMyItems(onPartial, target) {
   const base = await withSettings((f) => `query {
     me { id name }
     boards(${boardScope()}) {
@@ -42,7 +96,8 @@ async function fetchMyItems(onPartial) {
     }
   }`);
 
-  const meId = base.me.id;
+  const meId = String(base.me.id);
+  const tId = target ? String(target) : meId;
   const labels = {};
   const boards = (base.boards || []).filter(
     (b) => b.type !== 'document' && b.columns.some((c) => c.type === 'people'),
@@ -50,14 +105,17 @@ async function fetchMyItems(onPartial) {
 
   for (const b of boards) prepareBoard(b, labels);
 
-  // 1ª etapa: atribuídos a mim (rápido; já mostra na tela)
-  const mine = await queryItems(boards, meId, 'mine', labels);
-  const result = { me: base.me.name, meId: String(meId), items: mine, labels, at: Date.now() };
+  // 1ª etapa: atribuídos à pessoa (rápido; já mostra na tela)
+  const mine = await queryItems(boards, tId, meId, 'mine', labels);
+  const result = {
+    me: base.me.name, meId, targetId: tId,
+    items: mine, labels, at: Date.now(),
+  };
 
   // 2ª etapa: sem responsável, nos mesmos quadros
   if (settings.showUnassigned) {
     onPartial?.(result);
-    const free = await queryItems(boards, meId, 'unassigned', labels);
+    const free = await queryItems(boards, tId, meId, 'unassigned', labels);
     const seen = new Set(mine.map((i) => i.id));
     result.items = mine.concat(free.filter((i) => !seen.has(i.id)));
     result.at = Date.now();
@@ -76,8 +134,8 @@ function prepareBoard(b, labels) {
   for (const c of statusCols) labels[`${b.id}:${c.id}`] = parseLabels(c.settings_str ?? c.settings);
 }
 
-/** mode "mine" = atribuídos a mim; "unassigned" = todas as colunas de pessoas vazias */
-async function queryItems(boards, meId, mode, labels) {
+/** mode "mine" = atribuídos a `tId` (eu ou a pessoa do filtro); "unassigned" = todas as colunas de pessoas vazias */
+async function queryItems(boards, tId, meId, mode, labels) {
   const items = [];
   for (let i = 0; i < boards.length; i += BOARDS_PER_REQUEST) {
     const chunk = boards.slice(i, i + BOARDS_PER_REQUEST);
@@ -85,7 +143,7 @@ async function queryItems(boards, meId, mode, labels) {
     const parts = chunk.map((b, idx) => {
       const rules = b._peopleCols
         .map((pid) => (mode === 'mine'
-          ? `{column_id: ${gstr(pid)}, compare_value: [${gstr('person-' + meId)}], operator: any_of}`
+          ? `{column_id: ${gstr(pid)}, compare_value: [${gstr('person-' + tId)}], operator: any_of}`
           : `{column_id: ${gstr(pid)}, compare_value: [], operator: is_empty}`))
         .join(', ');
       // "mine": basta uma coluna me conter (or); "unassigned": todas vazias (and)
@@ -122,7 +180,7 @@ async function queryItems(boards, meId, mode, labels) {
         const peopleMap = {};
         for (const pid of b._peopleCols) peopleMap[pid] = normPersons(byId[pid]?.persons_and_teams);
         const cls = classifyPeople(peopleMap, meId);
-        if (mode === 'mine' ? !cls.mine : !cls.unassigned) continue;
+        if (mode === 'mine' ? !classifyPeople(peopleMap, tId).mine : !cls.unassigned) continue;
 
         items.push({
           id: it.id,
@@ -147,7 +205,148 @@ async function queryItems(boards, meId, mode, labels) {
 }
 
 const isVisible = (i) =>
-  (settings.showDone || !i.done) && (i.mine !== false || (settings.showUnassigned && i.unassigned));
+  (settings.showDone || !i.done) && (isHit(i) || (settings.showUnassigned && i.unassigned));
+
+function listTitle() {
+  return viewingMe() ? 'Meus itens' : `Itens de ${personName(viewUserId).split(' ')[0]}`;
+}
+
+// ---------------------------------------------------------------- filtro por pessoa (autocomplete)
+
+const fold = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+function personAvatar(p) {
+  if (p?.photo && /^https:\/\//.test(p.photo)) {
+    const img = el('img', 'avatar');
+    img.src = p.photo;
+    img.alt = '';
+    img.addEventListener('error', () => img.replaceWith(personInitials(p)));
+    return img;
+  }
+  return personInitials(p);
+}
+
+function personInitials(p) {
+  const parts = (p?.name || '?').trim().split(/\s+/);
+  return el('span', 'avatar', ((parts[0]?.[0] || '') + (parts[1]?.[0] || '')).toUpperCase());
+}
+
+const meEntry = () => {
+  const u = users?.list.find((p) => p.id === cache.meId);
+  return { id: cache.meId, name: cache.me, photo: u?.photo || null };
+};
+
+/** Campo fechado: avatar + nome da pessoa atual. */
+function renderPersonFilter() {
+  const bar = $('#filter-bar');
+  bar.hidden = !cache?.meId;
+  if (bar.hidden) return;
+  const input = $('#person-input');
+  const current = viewingMe() ? meEntry() : (users?.list.find((p) => p.id === viewUserId) || { id: viewUserId, name: personName(viewUserId) });
+  $('#person-avatar').replaceChildren(personAvatar(current));
+  if (document.activeElement !== input) input.value = viewingMe() ? `Eu (${cache.me})` : current.name;
+  $('#person-clear').hidden = viewingMe();
+}
+
+let menuIndex = 0;
+
+function personMatches() {
+  const q = fold($('#person-input').value.trim());
+  const me = meEntry();
+  const others = (users?.list || []).filter((p) => p.id !== cache.meId);
+  const all = [{ ...me, name: `Eu (${me.name})`, search: fold(`eu ${me.name}`) }, ...others];
+  if (!q) return all.slice(0, 80);
+  // começa com o termo primeiro, depois "contém" (em qualquer parte do nome)
+  const words = q.split(/\s+/);
+  const hits = all.filter((p) => { const n = p.search || fold(p.name); return words.every((w) => n.includes(w)); });
+  hits.sort((a, b) => (fold(b.name).startsWith(q) ? 1 : 0) - (fold(a.name).startsWith(q) ? 1 : 0));
+  return hits.slice(0, 80);
+}
+
+function renderPersonMenu() {
+  const menu = $('#person-menu');
+  const matches = personMatches();
+  menu.replaceChildren();
+  menuIndex = Math.min(menuIndex, Math.max(0, matches.length - 1));
+  if (!users) menu.append(el('div', 'pm-empty', usersLoading ? 'Carregando pessoas…' : 'Não foi possível carregar as pessoas'));
+  else if (!matches.length) menu.append(el('div', 'pm-empty', 'Ninguém encontrado'));
+  matches.forEach((p, i) => {
+    const current = p.id === (viewUserId || cache.meId);
+    const b = el('button', `pm-opt${i === menuIndex ? ' active' : ''}${current ? ' current' : ''}`);
+    b.type = 'button';
+    b.append(personAvatar(p), el('span', 'pm-name', p.name));
+    // mousedown: escolhe antes do blur do campo fechar o menu
+    b.addEventListener('mousedown', (e) => { e.preventDefault(); pickPerson(p.id); });
+    b.addEventListener('mousemove', () => {
+      if (menuIndex === i) return;
+      menuIndex = i;
+      menu.querySelectorAll('.pm-opt').forEach((o, j) => o.classList.toggle('active', j === i));
+    });
+    menu.append(b);
+  });
+  // fixed: a lista pode ser curta e o menu não pode ficar cortado pelo scroll dela
+  const r = $('.person-box').getBoundingClientRect();
+  menu.style.left = `${r.left}px`;
+  menu.style.top = `${r.bottom + 4}px`;
+  menu.style.width = `${r.width}px`;
+  menu.style.maxHeight = `${Math.max(120, window.innerHeight - r.bottom - 40)}px`;
+  menu.hidden = false;
+  menu._matches = matches;
+}
+
+function closePersonMenu() {
+  $('#person-menu').hidden = true;
+}
+
+function pickPerson(id) {
+  closePersonMenu();
+  $('#person-input').blur();
+  setViewUser(id);
+  renderPersonFilter();
+}
+
+$('#person-input').addEventListener('focus', (e) => {
+  e.target.value = '';
+  menuIndex = 0;
+  renderPersonMenu();
+  loadUsers().then(() => { if (document.activeElement === e.target) renderPersonMenu(); })
+    .catch((err) => { toast(`Pessoas: ${err}`, true); renderPersonMenu(); });
+});
+$('#person-input').addEventListener('input', () => { menuIndex = 0; renderPersonMenu(); });
+$('#person-input').addEventListener('blur', () => { closePersonMenu(); renderPersonFilter(); });
+$('#person-input').addEventListener('keydown', (e) => {
+  const menu = $('#person-menu');
+  const n = menu._matches?.length || 0;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!n) return;
+    menuIndex = (menuIndex + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+    menu.querySelectorAll('.pm-opt').forEach((o, j) => o.classList.toggle('active', j === menuIndex));
+    menu.querySelectorAll('.pm-opt')[menuIndex]?.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const p = menu._matches?.[menuIndex];
+    if (p) pickPerson(p.id);
+  } else if (e.key === 'Escape') {
+    e.target.blur();
+  }
+});
+$('#person-clear').addEventListener('click', () => pickPerson(cache.meId));
+
+/** Troca a pessoa da lista: mostra o que der na hora e busca a lista dela. */
+function setViewUser(id) {
+  if (!cache) return;
+  const next = String(id) === cache.meId ? null : String(id);
+  if (next === viewUserId) return;
+  viewUserId = next;
+  const saved = next ? null : store.get('cache', null);
+  cache = saved && saved.meId === cache.meId
+    ? saved
+    : { ...cache, targetId: next || cache.meId, items: [] };
+  if (!$('#view-list').hidden) $('#title').textContent = listTitle();
+  render();
+  refresh();
+}
 
 // ---------------------------------------------------------------- render
 
@@ -169,6 +368,9 @@ function render() {
   banner.hidden = !lastError;
   banner.textContent = lastError ? `⚠ ${lastError}` : '';
 
+  renderPersonFilter();
+  if (!$('#view-list').hidden) $('#title').textContent = listTitle();
+
   if (!cache) {
     empty.hidden = false;
     empty.textContent = loading ? 'Carregando seus itens…' : 'Nenhum dado ainda.';
@@ -179,16 +381,19 @@ function render() {
   const visible = cache.items.filter(isVisible).sort(sortItems);
   $('#count').textContent = String(visible.length);
 
+  const who = personName(targetId());
   empty.hidden = visible.length > 0;
-  empty.textContent = settings.showUnassigned
-    ? 'Nada atribuído a você nem sem responsável. 🎉'
-    : 'Nada atribuído a você por aqui. 🎉';
+  if (loading && !visible.length) empty.textContent = 'Carregando…';
+  else empty.textContent = settings.showUnassigned
+    ? `Nada atribuído a ${who} nem sem responsável. 🎉`
+    : `Nada atribuído a ${who} por aqui. 🎉`;
 
-  const mine = visible.filter((i) => i.mine !== false);
-  const free = visible.filter((i) => i.mine === false);
+  const mine = visible.filter(isHit);
+  const free = visible.filter((i) => !isHit(i));
   const withHeaders = settings.showUnassigned && free.length > 0;
 
-  if (withHeaders && mine.length) list.append(sectionHeader('Atribuídos a mim', mine.length));
+  const header = viewingMe() ? 'Atribuídos a mim' : `Atribuídos a ${who.split(' ')[0]}`;
+  if (withHeaders && mine.length) list.append(sectionHeader(header, mine.length));
   for (const item of mine) list.append(renderItem(item));
   if (withHeaders) list.append(sectionHeader('Sem responsável', free.length));
   for (const item of free) list.append(renderItem(item));
@@ -275,7 +480,7 @@ async function updateStatus(item, opt) {
   try {
     const res = await changeStatus(item.boardId, item.id, item.statusCol, opt.label);
     Object.assign(item, { status: res.status, color: res.color || item.color, done: isDoneStatus(labels, res.status) });
-    store.set('cache', cache);
+    saveCache();
     render();
     toast(`Status: ${res.status}`);
   } catch (err) {
@@ -302,7 +507,7 @@ async function toggleAssign(item, btn) {
       ? await unassignMe(item.boardId, item.id, item.people, cache.meId)
       : await assignMe(item.boardId, item.id, item.people, item.peopleCol, cache.meId);
     applyPeople(item, res.people);
-    store.set('cache', cache);
+    saveCache();
     render();
     if (wasMine) {
       toast(item.unassigned ? 'Removido de você — agora sem responsável' : 'Removido de você');
@@ -332,16 +537,24 @@ async function refresh() {
   loading = true;
   $('#btn-refresh').classList.add('spin');
   setFooter();
-  if (!cache) render();
+  render();
+  const forUser = viewUserId; // se o filtro mudar no meio, o resultado é descartado
+  const stale = () => forUser !== viewUserId;
   try {
-    cache = await fetchMyItems((partial) => {
-      // 1ª etapa pronta: mostra as minhas já, mantendo as "sem responsável" anteriores até chegar a 2ª
-      const prevFree = (cache?.items || []).filter((i) => i.mine === false);
+    const result = await fetchMyItems((partial) => {
+      if (stale()) return;
+      // 1ª etapa pronta: mostra as atribuídas já, mantendo as "sem responsável" anteriores até chegar a 2ª
+      const prevFree = (cache?.items || []).filter((i) => i.unassigned);
       const seen = new Set(partial.items.map((i) => i.id));
       cache = { ...partial, items: partial.items.concat(prevFree.filter((i) => !seen.has(i.id))) };
       render();
-    });
-    store.set('cache', cache);
+    }, forUser);
+    if (stale()) {
+      refreshQueued = true;
+    } else {
+      cache = result;
+      saveCache();
+    }
     lastError = null;
   } catch (err) {
     lastError = String(err);
@@ -404,7 +617,7 @@ async function showSettings(message) {
 function showList() {
   $('#view-settings').hidden = true;
   $('#view-list').hidden = false;
-  $('#title').textContent = 'Meus itens';
+  $('#title').textContent = listTitle();
   render();
 }
 
@@ -488,6 +701,9 @@ $('#settings-form').addEventListener('submit', async (ev) => {
 
   try {
     if (tokenChanged) {
+      viewUserId = null; // outro token pode ser outra pessoa (e outra conta)
+      users = null;
+      store.set('users', null);
       await invoke('save_token', { token });
       setMsg('Testando token…');
       const me = await gql('query { me { name } }');
@@ -520,6 +736,7 @@ $('#settings-form').addEventListener('submit', async (ev) => {
     if (scopeChanged) {
       // escopo novo: descarta a lista antiga em vez de mostrar itens de quadros fora da seleção
       cache = null;
+      viewUserId = null; // a pessoa escolhida pode não estar nos quadros novos
       store.set('cache', null);
       render();
     }
@@ -535,6 +752,7 @@ $('#btn-cancel').addEventListener('click', showList);
 $('#btn-clear').addEventListener('click', async () => {
   await invoke('clear_token');
   cache = null;
+  viewUserId = null;
   store.set('cache', null);
   showSettings('Token removido.');
 });
@@ -574,7 +792,7 @@ listen('item-changed', ({ payload }) => {
     Object.assign(item, { status: payload.status, color: payload.color || item.color, done: isDoneStatus(labels, payload.status) });
   }
   if (payload.people) applyPeople(item, payload.people);
-  store.set('cache', cache);
+  saveCache();
   render();
 });
 
@@ -590,4 +808,5 @@ listen('item-changed', ({ payload }) => {
   }
   schedule();
   refresh();
+  loadUsers().then(render).catch(() => {}); // fotos e nomes para o filtro por pessoa, em segundo plano
 })();

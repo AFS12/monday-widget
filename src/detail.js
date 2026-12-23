@@ -14,17 +14,20 @@ let loadSeq = 0;
 
 // Campo da foto do usuário varia entre versões da API; cai para "sem foto" se não existir
 let PHOTO_FIELD = 'photo_thumb';
+// Anexos em respostas: nem toda versão da API expõe "assets" em Reply
+let REPLY_ASSETS = true;
+const ASSET_FIELDS = 'assets { name public_url file_extension }';
 
 async function fetchItem(id) {
   if (!isId(id)) throw new Error('ID inválido');
-  try {
-    return await queryItem(id);
-  } catch (e) {
-    if (PHOTO_FIELD && /photo/i.test(String(e))) {
-      PHOTO_FIELD = '';
-      return queryItem(id);
+  for (;;) {
+    try {
+      return await queryItem(id);
+    } catch (e) {
+      if (PHOTO_FIELD && /photo/i.test(String(e))) { PHOTO_FIELD = ''; continue; }
+      if (REPLY_ASSETS && /assets/i.test(String(e))) { REPLY_ASSETS = false; continue; }
+      throw e;
     }
-    throw e;
   }
 }
 
@@ -55,8 +58,8 @@ async function queryItem(id) {
       updates(limit: 50) {
         id body created_at
         ${creator}
-        assets { name public_url file_extension }
-        replies { id body created_at ${creator} }
+        ${ASSET_FIELDS}
+        replies { id body created_at ${creator} ${REPLY_ASSETS ? ASSET_FIELDS : ''} }
       }
     }
   }`);
@@ -144,6 +147,12 @@ function section(title, count) {
 
 function render() {
   const main = $('#content');
+  // re-render não pode tirar o foco de quem está escrevendo
+  const active = document.activeElement?.closest?.('.composer');
+  if (active) {
+    const ta = active.querySelector('textarea');
+    pendingFocus = { key: active.dataset.key, pos: ta?.selectionStart };
+  }
   main.replaceChildren();
   closePicker();
   const it = item;
@@ -264,9 +273,11 @@ function render() {
   // --- atualizações
   const updates = it.updates || [];
   const sUpd = section('Atualizações', updates.length);
+  sUpd.append(renderComposer(''));
   if (!updates.length) sUpd.append(el('p', 'muted', 'Nenhuma atualização ainda.'));
   for (const u of updates) sUpd.append(renderUpdate(u));
   main.append(sUpd);
+  applyPendingFocus();
 
   const now = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   $('#footer').textContent = `Carregado às ${now}`;
@@ -360,7 +371,248 @@ function renderUpdate(u, isReply = false) {
   }
 
   for (const r of u.replies || []) card.append(renderUpdate(r, true));
+
+  if (!isReply) {
+    if (replyOpen.has(u.id)) {
+      card.append(renderComposer(u.id));
+    } else {
+      const btn = el('button', 'link reply-btn', 'Responder');
+      btn.addEventListener('click', () => {
+        replyOpen.add(u.id);
+        pendingFocus = { key: u.id };
+        render();
+      });
+      card.append(btn);
+    }
+  }
   return card;
+}
+
+// ---------------------------------------------------------------- escrever atualizações / respostas
+
+const MAX_FILE_MB = 50;
+const IMAGE_RE = /^image\/(png|jpe?g|gif|webp)$/;
+// rascunhos por caixa: '' = nova atualização; id = resposta àquela atualização
+const drafts = new Map();
+const replyOpen = new Set();
+let pendingFocus = null; // { key, pos } — caixa que deve receber o foco após o render
+
+function draft(key) {
+  if (!drafts.has(key)) drafts.set(key, { text: '', files: [], sending: false, createdId: null, status: '' });
+  return drafts.get(key);
+}
+
+function resetDrafts() {
+  for (const d of drafts.values()) for (const f of d.files) if (f.url) URL.revokeObjectURL(f.url);
+  drafts.clear();
+  replyOpen.clear();
+  pendingFocus = null;
+}
+
+function applyPendingFocus() {
+  if (!pendingFocus) return;
+  const ta = document.querySelector(`.composer[data-key="${CSS.escape(pendingFocus.key)}"] textarea`);
+  if (ta && !ta.disabled) {
+    ta.focus();
+    const pos = pendingFocus.pos ?? ta.value.length;
+    ta.setSelectionRange(pos, pos);
+  }
+  pendingFocus = null;
+}
+
+function renderComposer(key) {
+  const d = draft(key);
+  const isReplyBox = key !== '';
+  const box = el('div', isReplyBox ? 'composer reply-box' : 'composer');
+  box.dataset.key = key;
+
+  const ta = el('textarea', 'selectable');
+  ta.placeholder = d.createdId
+    ? 'Texto já publicado — envie de novo para tentar os anexos'
+    : isReplyBox ? 'Escreva uma resposta…' : 'Escreva uma atualização…';
+  ta.value = d.text;
+  ta.disabled = d.sending || !!d.createdId;
+  const autosize = () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(ta.scrollHeight + 2, 240)}px`; };
+  ta.addEventListener('input', () => { d.text = ta.value; autosize(); });
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(key); }
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      if (isReplyBox && !d.text.trim() && !d.files.length) closeReply(key); else ta.blur();
+    }
+  });
+  ta.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) { e.preventDefault(); addFiles(key, files); }
+  });
+  requestAnimationFrame(autosize);
+
+  // arrastar arquivos para a caixa
+  box.addEventListener('dragover', (e) => {
+    if (![...e.dataTransfer.types].includes('Files')) return;
+    e.preventDefault();
+    box.classList.add('drag');
+  });
+  box.addEventListener('dragleave', (e) => { if (!box.contains(e.relatedTarget)) box.classList.remove('drag'); });
+  box.addEventListener('drop', (e) => {
+    e.preventDefault();
+    box.classList.remove('drag');
+    if (e.dataTransfer.files.length) addFiles(key, [...e.dataTransfer.files]);
+  });
+
+  const atts = el('div', 'attachments');
+  renderAttachments(key, atts);
+
+  const bar = el('div', 'composer-bar');
+  const picker = el('input');
+  picker.type = 'file';
+  picker.multiple = true;
+  picker.hidden = true;
+  picker.addEventListener('change', () => { addFiles(key, [...picker.files]); picker.value = ''; });
+  const attach = el('button', 'icon-btn');
+  attach.type = 'button';
+  attach.title = 'Anexar arquivo ou imagem (também dá para colar ou arrastar)';
+  attach.append(icon('clip'));
+  attach.disabled = d.sending;
+  attach.addEventListener('click', () => picker.click());
+
+  const hint = el('span', 'composer-hint', d.status || 'Ctrl+Enter para enviar');
+  bar.append(picker, attach, hint);
+
+  if (isReplyBox) {
+    const cancel = el('button', 'btn-small ghost', 'Cancelar');
+    cancel.disabled = d.sending;
+    cancel.addEventListener('click', () => closeReply(key));
+    bar.append(cancel);
+  }
+  const sendBtn = el('button', 'btn-small primary', d.sending ? 'Enviando…' : isReplyBox ? 'Responder' : 'Publicar');
+  sendBtn.disabled = d.sending;
+  sendBtn.addEventListener('click', () => send(key));
+  bar.append(sendBtn);
+
+  box.append(ta, atts, bar);
+  return box;
+}
+
+function renderAttachments(key, container) {
+  const d = draft(key);
+  container.replaceChildren();
+  container.hidden = !d.files.length;
+  d.files.forEach((f, i) => {
+    const chip = el('div', f.url ? 'att image' : 'att');
+    if (f.url) {
+      const img = el('img');
+      img.src = f.url;
+      img.alt = f.file.name;
+      chip.append(img);
+    } else {
+      chip.append(el('span', 'att-name', `📎 ${f.file.name}`));
+    }
+    chip.title = `${f.file.name} · ${formatSize(f.file.size)}`;
+    const rm = el('button', 'att-rm', '×');
+    rm.title = 'Remover anexo';
+    rm.disabled = d.sending;
+    rm.addEventListener('click', () => {
+      if (f.url) URL.revokeObjectURL(f.url);
+      d.files.splice(i, 1);
+      renderAttachments(key, container);
+    });
+    chip.append(rm);
+    container.append(chip);
+  });
+}
+
+function formatSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function addFiles(key, files) {
+  const d = draft(key);
+  if (d.sending) return;
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  for (const file of files) {
+    if (file.size > MAX_FILE_MB * 1024 * 1024) { toast(`${file.name}: maior que ${MAX_FILE_MB} MB`, true); continue; }
+    let f = file;
+    // imagem colada vem como "image.png"; um nome com data facilita achar no monday
+    if (!file.name || /^image\.\w+$/i.test(file.name)) {
+      const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+      f = new File([file], `imagem-${stamp}.${ext}`, { type: file.type });
+    }
+    d.files.push({ file: f, url: IMAGE_RE.test(f.type) ? URL.createObjectURL(f) : null });
+  }
+  const atts = document.querySelector(`.composer[data-key="${CSS.escape(key)}"] .attachments`);
+  if (atts) renderAttachments(key, atts);
+}
+
+function closeReply(key) {
+  const d = drafts.get(key);
+  if (d?.sending) return;
+  if (d) for (const f of d.files) if (f.url) URL.revokeObjectURL(f.url);
+  drafts.delete(key);
+  replyOpen.delete(key);
+  render();
+}
+
+/** Texto simples → HTML do monday: uma linha por parágrafo, links clicáveis. */
+function toHtml(text) {
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return text.split(/\r?\n/).map((line) => {
+    if (!line.trim()) return '<p><br></p>';
+    const html = esc(line).replace(/https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"]/g, (u) => `<a href="${u}">${u}</a>`);
+    return `<p>${html}</p>`;
+  }).join('');
+}
+
+function refreshComposer(key) {
+  const old = document.querySelector(`.composer[data-key="${CSS.escape(key)}"]`);
+  if (old) old.replaceWith(renderComposer(key));
+}
+
+async function send(key) {
+  const d = draft(key);
+  if (d.sending || !item) return;
+  const text = d.text.trim();
+  if (!text && !d.files.length && !d.createdId) return;
+  const forItem = item.id;
+
+  d.sending = true;
+  d.status = 'Enviando…';
+  refreshComposer(key);
+  try {
+    if (!d.createdId) {
+      // o monday exige corpo; só anexos → lista os nomes
+      const body = text ? toHtml(text) : `<p>📎 ${d.files.map((f) => f.file.name).join(', ').replace(/[<>&]/g, '')}</p>`;
+      const data = await invoke('monday_query', {
+        query: 'mutation ($item: ID!, $body: String!, $parent: ID) { create_update(item_id: $item, body: $body, parent_id: $parent) { id } }',
+        variables: { item: forItem, body, parent: key || null },
+      });
+      d.createdId = String(data.create_update.id);
+      d.text = '';
+    }
+    // envia um por vez; os que já foram saem da lista (num novo envio só os que faltam)
+    while (d.files.length) {
+      const f = d.files[0];
+      d.status = `Enviando ${f.file.name}…`;
+      refreshComposer(key);
+      const bytes = new Uint8Array(await f.file.arrayBuffer());
+      await invoke('monday_upload', bytes, {
+        headers: { 'x-update-id': d.createdId, 'x-file-name': encodeURIComponent(f.file.name) },
+      });
+      if (f.url) URL.revokeObjectURL(f.url);
+      d.files.shift();
+    }
+    drafts.delete(key);
+    replyOpen.delete(key);
+    toast(key ? 'Resposta enviada' : 'Atualização publicada');
+    if (item?.id === forItem) await load(null, { keepScroll: true });
+  } catch (err) {
+    d.sending = false;
+    d.status = d.createdId ? 'Texto publicado; falhou um anexo' : '';
+    toast(d.createdId ? `Texto publicado, mas o anexo falhou: ${err}` : `Não foi possível enviar: ${err}`, true);
+    if (item?.id === forItem) refreshComposer(key);
+  }
 }
 
 function renderError(err) {
@@ -371,7 +623,8 @@ function renderError(err) {
 
 // ---------------------------------------------------------------- ações
 
-async function load(id) {
+async function load(id, { keepScroll = false } = {}) {
+  if (id && String(id) !== itemId) resetDrafts(); // outro item: rascunhos não se misturam
   if (id) itemId = String(id);
   const seq = ++loadSeq;
   $('#btn-reload').classList.add('spin');
@@ -380,8 +633,9 @@ async function load(id) {
     const it = await fetchItem(itemId);
     if (seq !== loadSeq) return; // outro item foi aberto enquanto carregava
     item = it;
+    const top = $('#content').scrollTop;
     render();
-    $('#content').scrollTop = 0;
+    $('#content').scrollTop = keepScroll ? top : 0;
   } catch (err) {
     if (seq === loadSeq) renderError(err);
   } finally {
@@ -462,7 +716,7 @@ $('#grip').addEventListener('mousedown', (e) => {
 });
 $('#content').addEventListener('scroll', closePicker);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !document.querySelector('.picker')) appWindow.close();
+  if (e.key === 'Escape' && !document.querySelector('.picker') && !e.target.closest?.('textarea')) appWindow.close();
 });
 
 listen(`load-${WIN}`, ({ payload }) => load(payload));
