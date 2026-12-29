@@ -286,7 +286,12 @@ li.subtask .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap
 .u-body { line-height: 1.5; word-break: break-word; }
 .u-body p { margin: 0 0 6px; }
 .u-body p:last-child { margin-bottom: 0; }
-.u-body ul, .u-body ol { margin: 4px 0; padding-left: 20px; }
+.u-body ul, .u-body ol { margin: 4px 0 8px; padding: 0 0 0 22px; }
+.u-body ul { list-style: disc; }
+.u-body ul ul { list-style: circle; }
+.u-body li ul, .u-body li ol { margin: 2px 0; }
+/* desfaz a grade/hover do "li" global, que é da lista de tarefas */
+.u-body li { display: list-item; padding: 0; margin: 2px 0; border-radius: 0; cursor: inherit; background: none; }
 .u-body img { max-width: 100%; border-radius: 6px; margin: 4px 0; }
 .u-body a, .assets a { color: var(--accent); }
 .u-body blockquote { margin: 4px 0; padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
