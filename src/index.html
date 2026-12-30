@@ -32,6 +32,16 @@
 
     <!-- Lista de itens -->
     <main id="view-list">
+      <div id="filter-bar" class="filter-bar" hidden>
+        <div class="person-box" title="Ver as tarefas atribuídas a outra pessoa">
+          <span id="person-avatar"></span>
+          <input id="person-input" type="text" placeholder="Pesquisar pessoa…" spellcheck="false" autocomplete="off" />
+          <button id="person-clear" type="button" class="icon-btn" title="Voltar para as minhas" hidden>
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+        </div>
+        <div id="person-menu" class="person-menu" hidden></div>
+      </div>
       <div id="banner" class="banner" hidden></div>
       <ul id="items"></ul>
       <div id="empty" class="empty" hidden></div>
